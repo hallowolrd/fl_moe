@@ -312,9 +312,9 @@ class OMoESwitchMoE(base.SwitchMoE):
 
         if self.expert_capacity:
             assigned_experts, capacity = self._assign_experts_with_capacity(
-                router_probabilities,
-                top1_experts,
+                top1_experts.unsqueeze(1)
             )
+            assigned_experts = assigned_experts.squeeze(1)
         else:
             assigned_experts = top1_experts
             capacity = None
@@ -358,17 +358,9 @@ class OMoESwitchMoE(base.SwitchMoE):
             dim=1,
         )
 
-        # Capacity overflow may reroute a token to a fallback expert. Use the
-        # actually dispatched expert as the final Gram-Schmidt column; dropped
-        # tokens use their original Top-1 expert only to define a valid order.
-        selected_for_orthogonalization = torch.where(
-            assigned_experts >= 0,
-            assigned_experts,
-            top1_experts,
-        )
         orthogonalization_result = _gram_schmidt_expert_outputs(
             expert_outputs=all_expert_outputs,
-            selected_experts=selected_for_orthogonalization,
+            selected_experts=top1_experts,
             return_diagnostics=self.collect_router_statistics,
         )
         if self.collect_router_statistics:
@@ -412,10 +404,6 @@ class OMoESwitchMoE(base.SwitchMoE):
                 assigned_experts[assigned_experts >= 0],
                 minlength=self.num_experts,
             )
-            rerouted_mask = (
-                (assigned_experts >= 0)
-                & (assigned_experts != top1_experts)
-            )
             dropped_mask = assigned_experts < 0
             stats = {
                 "tokens_per_expert": tokens_per_expert,
@@ -423,11 +411,8 @@ class OMoESwitchMoE(base.SwitchMoE):
                 "top1_prob_sum": top1_probabilities.sum(),
                 "num_tokens": num_tokens,
                 "processed_tokens_per_expert": processed_tokens_per_expert,
-                "rerouted_tokens": int(rerouted_mask.sum().item()),
-                "rerouted_tokens_per_expert": torch.bincount(
-                    assigned_experts[rerouted_mask],
-                    minlength=self.num_experts,
-                ),
+                "rerouted_tokens": 0,
+                "rerouted_tokens_per_expert": torch.zeros_like(tokens_per_expert),
                 "dropped_tokens": int(dropped_mask.sum().item()),
                 **orthogonalization_diagnostics,
             }

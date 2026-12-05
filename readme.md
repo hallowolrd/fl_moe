@@ -33,7 +33,6 @@ CUDA_VISIBLE_DEVICES=1 python algorithms/uniform.py \
     --dropout 0.0 \
     --aux-loss-coef 0.0 \
     --capacity-factor 0.0 \
-    --token-dropping false \
     --optimizer sgd \
     --lr 0.01 \
     --momentum 0 \
@@ -42,6 +41,7 @@ CUDA_VISIBLE_DEVICES=1 python algorithms/uniform.py \
     --output-dir outputs/qingcai
 ```
 
+`--capacity-factor 0` 关闭专家容量限制。设为正数后，满载的 Top-k 候选会被跳过。若所有候选都无法接收该 token，它会通过残差连接继续传递。
 
 ## 当前算法
 

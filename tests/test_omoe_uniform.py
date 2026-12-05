@@ -313,7 +313,7 @@ class OMoESwitchMoETests(unittest.TestCase):
                     0.0,
                 )
 
-    def test_capacity_rerouting_is_preserved(self) -> None:
+    def test_capacity_drops_tokens_from_the_full_preferred_expert(self) -> None:
         moe = self._make_moe(capacity_factor=1.0)
         inputs = torch.randn(1, 6, 4)
 
@@ -323,15 +323,15 @@ class OMoESwitchMoETests(unittest.TestCase):
         self.assertEqual(stats["tokens_per_expert"].tolist(), [6, 0, 0])
         self.assertEqual(
             stats["processed_tokens_per_expert"].tolist(),
-            [2, 2, 2],
+            [2, 0, 0],
         )
-        self.assertEqual(stats["rerouted_tokens"], 4)
-        self.assertEqual(stats["dropped_tokens"], 0)
+        self.assertEqual(stats["rerouted_tokens"], 0)
+        self.assertEqual(stats["dropped_tokens"], 4)
+        torch.testing.assert_close(outputs[:, 2:], torch.zeros_like(outputs[:, 2:]))
 
-    def test_token_dropping_is_preserved(self) -> None:
+    def test_below_unit_capacity_automatically_enables_token_dropping(self) -> None:
         moe = self._make_moe(
             capacity_factor=0.5,
-            token_dropping=True,
         )
         inputs = torch.randn(1, 8, 4)
 
@@ -340,9 +340,10 @@ class OMoESwitchMoETests(unittest.TestCase):
         self.assertEqual(tuple(outputs.shape), (1, 8, 4))
         self.assertEqual(
             stats["processed_tokens_per_expert"].tolist(),
-            [2, 2, 2],
+            [2, 0, 0],
         )
-        self.assertEqual(stats["dropped_tokens"], 2)
+        self.assertTrue(moe.token_dropping)
+        self.assertEqual(stats["dropped_tokens"], 6)
         self.assertTrue(torch.equal(outputs[:, 6:, :], torch.zeros_like(outputs[:, 6:, :])))
 
 

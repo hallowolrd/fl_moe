@@ -40,12 +40,9 @@ class SwitchViTTests(unittest.TestCase):
             ("top_k", 0),
             ("top_k", True),
             ("top_k", 5),
-            ("overflow_policy", "invalid"),
             ("aux_loss_coef", -0.1),
             ("capacity_factor", float("nan")),
-            ("capacity_factor", 0.5),
             ("token_dropping", 1),
-            ("token_dropping", True),
             ("router_statistics", 1),
         )
         for field, value in invalid_model_values:
@@ -117,18 +114,20 @@ class SwitchViTTests(unittest.TestCase):
             "uniform.py",
             "--num-experts", "4",
             "--top-k", "2",
-            "--overflow-policy", "reroute",
+            "--capacity-factor", "0.5",
+            "--token-dropping", "False",
         ]
         with patch.object(sys, "argv", argv):
             args = base.parse_args()
         cfg = base.load_embedded_config(
             config_overrides=base.build_common_cli_overrides(args)
         )
+        self.assertTrue(cfg.model_cfg.token_dropping)
         model = base.build_switch_vit_model(cfg)
         for block in model.blocks:
             if block.use_moe:
                 self.assertEqual(block.mlp.top_k, 2)
-                self.assertEqual(block.mlp.overflow_policy, "reroute")
+                self.assertTrue(block.mlp.token_dropping)
 
     def test_switch_vit_cli_accepts_explicit_boolean_values(self) -> None:
         argv = [
@@ -156,6 +155,12 @@ class SwitchViTTests(unittest.TestCase):
 
     def test_switch_vit_cli_rejects_invalid_boolean_values(self) -> None:
         argv = ["uniform.py", "--token-dropping", "sometimes"]
+        with patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit):
+                base.parse_args()
+
+    def test_overflow_policy_is_no_longer_a_cli_option(self) -> None:
+        argv = ["uniform.py", "--overflow-policy", "reroute"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit):
                 base.parse_args()
@@ -324,14 +329,12 @@ class SwitchViTTests(unittest.TestCase):
         self,
         num_experts: int,
         capacity_factor: float,
-        token_dropping: bool,
     ) -> base.SwitchMoE:
         moe = base.SwitchMoE(
             hidden_dim=4,
             expert_hidden_dim=8,
             num_experts=num_experts,
             capacity_factor=capacity_factor,
-            token_dropping=token_dropping,
         )
         with torch.no_grad():
             moe.router.projection.weight.zero_()
@@ -404,19 +407,6 @@ class SwitchViTTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, field):
                         base.SwitchMoE(**common, **{field: value})
 
-        with self.assertRaisesRegex(ValueError, "capacity_factor"):
-            base.SwitchMoE(
-                **common,
-                capacity_factor=0.0,
-                token_dropping=True,
-            )
-        with self.assertRaisesRegex(ValueError, "capacity_factor"):
-            base.SwitchMoE(
-                **common,
-                capacity_factor=0.5,
-                token_dropping=False,
-            )
-
     def test_switch_vit_builder_rejects_invalid_moe_boolean_options(self) -> None:
         for field in ("token_dropping", "router_statistics"):
             with self.subTest(field=field):
@@ -433,11 +423,10 @@ class SwitchViTTests(unittest.TestCase):
                 "model_cfg": {"routing": "top2"},
             })
 
-    def test_capacity_reroutes_overflow_across_all_experts_without_dropping(self) -> None:
+    def test_top1_drops_overflow_even_when_other_experts_have_capacity(self) -> None:
         moe = self._make_constant_router_moe(
             num_experts=3,
             capacity_factor=1.0,
-            token_dropping=False,
         )
         inputs = torch.randn(1, 9, 4)
 
@@ -448,13 +437,14 @@ class SwitchViTTests(unittest.TestCase):
         self.assertEqual(stats["tokens_per_expert"].tolist(), [9, 0, 0])
         self.assertEqual(
             stats["processed_tokens_per_expert"].tolist(),
-            [3, 3, 3],
+            [3, 0, 0],
         )
-        self.assertEqual(stats["rerouted_tokens"], 6)
-        self.assertEqual(stats["dropped_tokens"], 0)
+        self.assertEqual(stats["rerouted_tokens"], 0)
+        self.assertEqual(stats["dropped_tokens"], 6)
+        torch.testing.assert_close(outputs[:, 3:], torch.zeros_like(outputs[:, 3:]))
         self.assertEqual(
             stats["rerouted_tokens_per_expert"].tolist(),
-            [0, 3, 3],
+            [0, 0, 0],
         )
 
     def test_top_k_combines_original_router_gates_and_backpropagates(self) -> None:
@@ -480,70 +470,68 @@ class SwitchViTTests(unittest.TestCase):
         self.assertGreater(moe.router.projection.bias.grad.abs().sum().item(), 0.0)
         self.assertIsNone(moe.experts["expert_2"].fc2.bias.grad)
 
-    def test_top_k_capacity_preserves_partial_dispatch_or_reroutes(self) -> None:
+    def test_top_k_capacity_preserves_partial_dispatch(self) -> None:
         probabilities = torch.tensor([[0.20, 0.70, 0.10], [0.60, 0.30, 0.10]])
-        for policy, expected in (("auto", [0.70, 0.60]), ("reroute", [0.80, 0.60])):
-            with self.subTest(policy=policy):
-                moe = base.SwitchMoE(
-                    hidden_dim=1,
-                    expert_hidden_dim=2,
-                    num_experts=3,
-                    top_k=2,
-                    capacity_factor=0.75,
-                    token_dropping=True,
-                    overflow_policy=policy,
-                )
-                # Constant experts make each gate's contribution visible.
-                with torch.no_grad():
-                    for expert in moe.experts.values():
-                        expert.fc2.weight.zero_()
-                        expert.fc2.bias.fill_(1)
-                top1_probabilities, top1_experts = probabilities.max(dim=1)
-                with patch.object(
-                    moe.router,
-                    "forward",
-                    return_value=(probabilities, top1_probabilities, top1_experts),
-                ):
-                    output, stats, _ = moe(torch.zeros(1, 2, 1))
+        moe = base.SwitchMoE(
+            hidden_dim=1,
+            expert_hidden_dim=2,
+            num_experts=3,
+            top_k=2,
+            capacity_factor=0.75,
+        )
+        with torch.no_grad():
+            for expert in moe.experts.values():
+                expert.fc2.weight.zero_()
+                expert.fc2.bias.fill_(1)
+        top1_probabilities, top1_experts = probabilities.max(dim=1)
+        with patch.object(
+            moe.router,
+            "forward",
+            return_value=(probabilities, top1_probabilities, top1_experts),
+        ):
+            output, stats, _ = moe(torch.zeros(1, 2, 1))
 
-                torch.testing.assert_close(output.flatten(), torch.tensor(expected))
-                self.assertEqual(stats["tokens_per_expert"].tolist(), [2, 2, 0])
-                self.assertEqual(stats["rerouted_tokens"], int(policy == "reroute"))
-                self.assertEqual(stats["dropped_tokens"], 0)
+        torch.testing.assert_close(output.flatten(), torch.tensor([0.70, 0.60]))
+        self.assertEqual(stats["tokens_per_expert"].tolist(), [2, 2, 0])
+        self.assertEqual(stats["processed_tokens_per_expert"].tolist(), [1, 1, 0])
+        self.assertEqual(stats["rerouted_tokens"], 0)
+        self.assertEqual(stats["dropped_tokens"], 0)
 
     def test_top_k_token_dropping_requires_all_candidates_to_be_full(self) -> None:
-        for token_dropping in (True, False):
-            with self.subTest(token_dropping=token_dropping):
-                moe = base.SwitchMoE(
-                    hidden_dim=1,
-                    expert_hidden_dim=2,
-                    num_experts=4,
-                    top_k=2,
-                    capacity_factor=1.0,
-                    token_dropping=token_dropping,
-                )
-                with torch.no_grad():
-                    moe.router.projection.weight.zero_()
-                    moe.router.projection.bias.copy_(torch.tensor([4., 3., 2., 1.]))
-                inputs = torch.zeros(1, 3, 1)
-                if token_dropping:
-                    output, stats, _ = moe(inputs)
-                    torch.testing.assert_close(output[:, -1], torch.zeros(1, 1))
-                    self.assertEqual(stats["dropped_tokens"], 1)
-                    self.assertEqual(stats["processed_tokens_per_expert"].tolist(), [2, 2, 0, 0])
-                else:
-                    with self.assertRaisesRegex(RuntimeError, "token_dropping=False"):
-                        moe(inputs)
+        moe = base.SwitchMoE(
+            hidden_dim=1,
+            expert_hidden_dim=2,
+            num_experts=4,
+            top_k=2,
+            capacity_factor=1.0,
+            token_dropping=False,
+        )
+        with torch.no_grad():
+            moe.router.projection.weight.zero_()
+            moe.router.projection.bias.copy_(torch.tensor([4., 3., 2., 1.]))
+
+        output, stats, _ = moe(torch.zeros(1, 3, 1))
+
+        self.assertTrue(moe.token_dropping)
+        torch.testing.assert_close(output[:, -1], torch.zeros(1, 1))
+        self.assertEqual(stats["dropped_tokens"], 1)
+        self.assertEqual(stats["processed_tokens_per_expert"].tolist(), [2, 2, 0, 0])
 
     def test_switch_vit_capacity_config_reaches_every_moe_layer(self) -> None:
         cfg = {
             **self.cfg,
             "model_cfg": {
                 "capacity_factor": 1.0,
-                "token_dropping": False,
             },
         }
         model = base.build_switch_vit_model(cfg)
+        with torch.no_grad():
+            for block in model.blocks:
+                if block.use_moe:
+                    block.mlp.router.projection.weight.zero_()
+                    block.mlp.router.projection.bias.copy_(
+                        torch.tensor([4., 3., 2., 1.])
+                    )
         images = torch.randn(1, 3, 32, 32)
 
         output = model(images)
@@ -555,19 +543,18 @@ class SwitchViTTests(unittest.TestCase):
         for block_index in (1, 3, 5):
             moe = model.blocks[block_index].mlp
             self.assertTrue(moe.expert_capacity)
-            self.assertFalse(moe.token_dropping)
+            self.assertTrue(moe.token_dropping)
             layer_stats = output.moe_stats[f"blocks.{block_index}.mlp"]
             self.assertEqual(
                 int(layer_stats["processed_tokens_per_expert"].sum().item()),
-                65,
+                17,
             )
-            self.assertEqual(layer_stats["dropped_tokens"], 0)
+            self.assertEqual(layer_stats["dropped_tokens"], 48)
 
-    def test_token_dropping_only_occurs_after_all_experts_are_full(self) -> None:
+    def test_zero_capacity_factor_disables_token_dropping(self) -> None:
         moe = self._make_constant_router_moe(
             num_experts=3,
-            capacity_factor=0.5,
-            token_dropping=True,
+            capacity_factor=0.0,
         )
         inputs = torch.randn(1, 8, 4)
 
@@ -576,30 +563,28 @@ class SwitchViTTests(unittest.TestCase):
         self.assertEqual(tuple(outputs.shape), (1, 8, 4))
         self.assertEqual(
             stats["processed_tokens_per_expert"].tolist(),
-            [2, 2, 2],
+            [8, 0, 0],
         )
-        self.assertEqual(stats["rerouted_tokens"], 4)
-        self.assertEqual(stats["dropped_tokens"], 2)
-        self.assertEqual(int(stats["overflow_tokens_per_expert"].sum().item()), 6)
+        self.assertFalse(moe.token_dropping)
+        self.assertEqual(stats["rerouted_tokens"], 0)
+        self.assertEqual(stats["dropped_tokens"], 0)
+        self.assertEqual(int(stats["overflow_tokens_per_expert"].sum().item()), 0)
 
-    def test_capacity_and_token_dropping_configuration_validation(self) -> None:
-        with self.assertRaisesRegex(base.ConfigError, "capacity_factor"):
-            base.build_switch_vit_model({
-                **self.cfg,
-                "model_cfg": {
-                    "capacity_factor": 0.5,
-                    "token_dropping": False,
-                },
-            })
-
-        with self.assertRaisesRegex(base.ConfigError, "capacity_factor"):
-            base.build_switch_vit_model({
-                **self.cfg,
-                "model_cfg": {
-                    "capacity_factor": 0.0,
-                    "token_dropping": True,
-                },
-            })
+    def test_capacity_overrides_legacy_token_dropping_configuration(self) -> None:
+        for capacity_factor, expected in ((0.0, False), (0.5, True)):
+            with self.subTest(capacity_factor=capacity_factor):
+                model_cfg = {
+                    "capacity_factor": capacity_factor,
+                    "token_dropping": not expected,
+                    "overflow_policy": "reroute",
+                }
+                cfg = base.load_embedded_config(
+                    config_overrides={"model_cfg": model_cfg}
+                )
+                self.assertIs(cfg.model_cfg.token_dropping, expected)
+                self.assertNotIn("overflow_policy", cfg.model_cfg)
+                model = base.build_switch_vit_model({**self.cfg, "model_cfg": model_cfg})
+                self.assertIs(model.blocks[1].mlp.token_dropping, expected)
 
 
 if __name__ == "__main__":
