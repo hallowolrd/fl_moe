@@ -10233,6 +10233,7 @@ def main(
         ExpertClientTrainingStrategyBuilder
     ] = None,
     model_builder: Optional[ModelBuilder] = None,
+    post_training: Optional[Callable[[argparse.Namespace, FLServer, Path], None]] = None,
 ) -> int:
     """
     训练入口。
@@ -10319,6 +10320,7 @@ def main(
                 expert_evidence_collector=expert_evidence_collector,
                 method_client_diagnostics_builder=method_client_diagnostics_builder,
                 expert_client_training_strategy_builder=expert_client_training_strategy_builder,
+                post_training=post_training,
             )
         except Exception:
             print()
@@ -10341,6 +10343,7 @@ def run_training(
     expert_client_training_strategy_builder: Optional[
         ExpertClientTrainingStrategyBuilder
     ] = None,
+    post_training: Optional[Callable[[argparse.Namespace, FLServer, Path], None]] = None,
 ) -> int:
     """
     实际训练流程。
@@ -10463,6 +10466,9 @@ def run_training(
             _default_config_value("logging.save_results_csv"),
         ),
     )
+
+    if post_training is not None:
+        post_training(args, server, run_dir)
 
     print()
     print("=" * 80)
