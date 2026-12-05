@@ -54,6 +54,7 @@ SUPPORTED_DIRICHLET_SAMPLE_BALANCE = (
 
 ROUTING_TOP1 = "top1"
 SUPPORTED_ROUTING_TYPES = (ROUTING_TOP1,)
+OVERFLOW_POLICIES = ("auto", "drop", "reroute")
 
 
 DEFAULT_CONFIG = {
@@ -89,6 +90,8 @@ DEFAULT_CONFIG = {
         "expert_hidden_dim": 1024,
         "moe_block_indices": [2, 4, 6],
         "routing": ROUTING_TOP1,
+        "top_k": 1,
+        "overflow_policy": "auto",
         "aux_loss_coef": 0.0,
         "capacity_factor": 0.0,
         "token_dropping": False,
@@ -2075,15 +2078,29 @@ def _validate_switch_moe_parameters(
     aux_loss_coef: Any,
     capacity_factor: Any,
     token_dropping: Any,
+    top_k: Any = DEFAULT_CONFIG["model_cfg"]["top_k"],
+    overflow_policy: Any = DEFAULT_CONFIG["model_cfg"]["overflow_policy"],
     num_experts_name: str = "num_experts",
     router_statistics_name: str = "router_statistics",
     aux_loss_coef_name: str = "aux_loss_coef",
     capacity_factor_name: str = "capacity_factor",
     token_dropping_name: str = "token_dropping",
+    top_k_name: str = "top_k",
+    overflow_policy_name: str = "overflow_policy",
 ) -> Tuple[float, float]:
     """统一校验 SwitchMoE 的参数类型、数值范围及容量组合约束。"""
     if not _is_positive_int_value(num_experts):
         raise ValueError(f"{num_experts_name} 必须是正整数，当前值：{num_experts!r}。")
+    if not _is_positive_int_value(top_k) or top_k > num_experts:
+        raise ValueError(
+            f"{top_k_name} 必须是 1 到 num_experts ({num_experts}) 之间的整数，"
+            f"当前值：{top_k!r}。"
+        )
+    if overflow_policy not in OVERFLOW_POLICIES:
+        raise ValueError(
+            f"{overflow_policy_name} 必须是 {'、'.join(OVERFLOW_POLICIES)} 之一，"
+            f"当前值：{overflow_policy!r}。"
+        )
     if type(router_statistics) is not bool:
         raise TypeError(
             f"{router_statistics_name} 必须是 bool，当前值：{router_statistics!r}"
@@ -2139,6 +2156,8 @@ def _validate_switch_vit_parameters(
     aux_loss_coef: Any,
     capacity_factor: Any,
     token_dropping: Any,
+    top_k: Any = DEFAULT_CONFIG["model_cfg"]["top_k"],
+    overflow_policy: Any = DEFAULT_CONFIG["model_cfg"]["overflow_policy"],
     field_prefix: str = "",
 ) -> Tuple[Tuple[int, int, int], Tuple[int, ...], float, float, float]:
     """统一校验 SwitchViT 结构参数、MoE 参数及其组合约束。"""
@@ -2233,10 +2252,14 @@ def _validate_switch_vit_parameters(
             aux_loss_coef=aux_loss_coef,
             capacity_factor=capacity_factor,
             token_dropping=token_dropping,
+            top_k=top_k,
+            overflow_policy=overflow_policy,
             router_statistics_name=f"{field_prefix}router_statistics",
             aux_loss_coef_name=f"{field_prefix}aux_loss_coef",
             capacity_factor_name=f"{field_prefix}capacity_factor",
             token_dropping_name=f"{field_prefix}token_dropping",
+            top_k_name=f"{field_prefix}top_k",
+            overflow_policy_name=f"{field_prefix}overflow_policy",
         )
     )
 
@@ -2275,6 +2298,10 @@ def _validate_switch_model_config(
             aux_loss_coef=model_cfg.get("aux_loss_coef"),
             capacity_factor=model_cfg.get("capacity_factor"),
             token_dropping=model_cfg.get("token_dropping"),
+            top_k=model_cfg.get("top_k", DEFAULT_CONFIG["model_cfg"]["top_k"]),
+            overflow_policy=model_cfg.get(
+                "overflow_policy", DEFAULT_CONFIG["model_cfg"]["overflow_policy"]
+            ),
             field_prefix="model_cfg.",
         )
     except (TypeError, ValueError) as exc:
@@ -5447,12 +5474,10 @@ class SwitchRouter(nn.Module):
 
 class SwitchMoE(nn.Module):
     """
-    支持容量限制和溢出处理的 Top-1 Switch FFN。
+    支持 Top-k 路由和容量限制的 Switch FFN。
 
-    启用 Expert Capacity 后，Token 首先尝试分配给路由概率最高的 Expert。
-    发生容量溢出时，Token 按剩余专家的 Router 概率从高到低依次尝试。
-    如果所有 Expert 均已满载，仅在 token_dropping=True 时丢弃 Token；
-    否则配置必须保证所有 Token 都有足够的总容量可供分配。
+    原始 Top-k 候选按概率由高到低分配。reroute 模式可继续尝试后续专家。
+    有部分分配成功时保留相应专家输出。仅 token_dropping=True 允许跳过整个 Token。
     """
 
     def __init__(
@@ -5467,6 +5492,8 @@ class SwitchMoE(nn.Module):
         aux_loss_coef: float = DEFAULT_CONFIG["model_cfg"]["aux_loss_coef"],
         capacity_factor: float = DEFAULT_CONFIG["model_cfg"]["capacity_factor"],
         token_dropping: bool = DEFAULT_CONFIG["model_cfg"]["token_dropping"],
+        top_k: int = DEFAULT_CONFIG["model_cfg"]["top_k"],
+        overflow_policy: str = DEFAULT_CONFIG["model_cfg"]["overflow_policy"],
     ) -> None:
         super().__init__()
         if not _is_positive_int_value(hidden_dim):
@@ -5488,6 +5515,8 @@ class SwitchMoE(nn.Module):
             aux_loss_coef=aux_loss_coef,
             capacity_factor=capacity_factor,
             token_dropping=token_dropping,
+            top_k=top_k,
+            overflow_policy=overflow_policy,
             router_statistics_name="collect_router_statistics",
         )
         auxiliary_loss = aux_loss_coef > 0.0
@@ -5500,6 +5529,10 @@ class SwitchMoE(nn.Module):
         self.expert_capacity = expert_capacity
         self.capacity_factor = capacity_factor
         self.token_dropping = token_dropping
+        self.top_k = top_k
+        if overflow_policy == "auto":
+            overflow_policy = "reroute" if top_k == 1 else "drop"
+        self.overflow_policy = overflow_policy
 
         self.router = SwitchRouter(
             hidden_dim=hidden_dim,
@@ -5514,22 +5547,11 @@ class SwitchMoE(nn.Module):
             for expert_id in range(self.num_experts)
         })
 
-    def _assign_experts_with_capacity(
-        self,
+    @staticmethod
+    def _rank_experts(
         router_probabilities: torch.Tensor,
         top1_experts: torch.Tensor,
-    ) -> Tuple[torch.Tensor, int]:
-        """
-        在遵守各 Expert 容量限制的前提下，按候选优先级分轮分配 Token。
-
-        每个 Expert 的队列保留 Token 展平后的原始顺序。
-        只有当前候选 Expert 已无剩余容量时，Token 才会尝试下一个候选 Expert。
-        """
-        num_tokens = int(top1_experts.numel())
-        capacity = int(math.ceil(
-            (num_tokens / self.num_experts) * self.capacity_factor
-        ))
-
+    ) -> torch.Tensor:
         # 将排名第一的专家固定为 torch.max 返回的 Top-1 结果。
         # 同时避免 argmax 与 argsort 在概率相同时采用不同的排序规则。
         remaining_probabilities = router_probabilities.clone()
@@ -5542,13 +5564,30 @@ class SwitchMoE(nn.Module):
             remaining_probabilities,
             dim=-1,
             descending=True,
-        )[:, : self.num_experts - 1]
-        routing_order = torch.cat(
+        )[:, :-1]
+        return torch.cat(
             (top1_experts.unsqueeze(1), remaining_order),
             dim=1,
         )
 
-        assigned_experts = torch.full_like(top1_experts, -1)
+    def _assign_experts_with_capacity(
+        self,
+        router_probabilities: torch.Tensor,
+        top1_experts: torch.Tensor,
+        routing_order: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, int]:
+        """按候选排名分轮派发，同一专家内保留 Token 的原始顺序。"""
+        num_tokens = int(top1_experts.numel())
+        capacity = int(math.ceil(
+            (num_tokens * self.top_k / self.num_experts) * self.capacity_factor
+        ))
+        if routing_order is None:
+            routing_order = self._rank_experts(router_probabilities, top1_experts)
+        if self.overflow_policy == "drop":
+            routing_order = routing_order[:, :self.top_k]
+
+        assigned_experts = top1_experts.new_full((num_tokens, self.top_k), -1)
+        assigned_counts = torch.zeros_like(top1_experts)
         expert_loads = [0 for _ in range(self.num_experts)]
         active_indices = torch.arange(
             num_tokens,
@@ -5556,18 +5595,12 @@ class SwitchMoE(nn.Module):
             dtype=torch.long,
         )
 
-        for preference_rank in range(self.num_experts):
+        for preference_rank in range(routing_order.size(1)):
             if active_indices.numel() == 0:
                 break
 
-            proposed_experts = routing_order.index_select(
-                0,
-                active_indices,
-            )[:, preference_rank]
-            accepted_mask = torch.zeros(
-                active_indices.numel(),
-                dtype=torch.bool,
-                device=active_indices.device,
+            proposed_experts = routing_order[:, preference_rank].index_select(
+                0, active_indices
             )
 
             for expert_id in range(self.num_experts):
@@ -5587,21 +5620,23 @@ class SwitchMoE(nn.Module):
                     0,
                     accepted_positions,
                 )
-                assigned_experts[accepted_indices] = expert_id
+                slots = assigned_counts[accepted_indices]
+                assigned_experts[accepted_indices, slots] = expert_id
+                assigned_counts[accepted_indices] = slots + 1
                 expert_loads[expert_id] += int(accepted_indices.numel())
-                accepted_mask[accepted_positions] = True
 
-            # 保持被拒绝 Token 的原始相对顺序，
-            # 以便进入下一轮候选专家分配。
-            active_indices = active_indices[~accepted_mask]
+            active_indices = active_indices[
+                assigned_counts[active_indices] < self.top_k
+            ]
 
-        if active_indices.numel() > 0 and not self.token_dropping:
+        if not self.token_dropping and bool((assigned_counts == 0).any().item()):
             raise RuntimeError(
-                "No-Token-Left-Behind 路由未能分配全部 Token；"
-                "请检查 capacity_factor 和专家容量配置。"
+                "有 Token 未分配到任何专家，但 token_dropping=False。"
+                "请提高 capacity_factor、启用 token_dropping 或尝试 reroute。"
             )
 
-        return assigned_experts, capacity
+        # 旧的 Top-1 调用方使用一维专家 ID。
+        return assigned_experts.squeeze(1), capacity
 
     def forward(
         self,
@@ -5623,24 +5658,38 @@ class SwitchMoE(nn.Module):
             flat_tokens
         )
 
+        needs_other_experts = self.top_k > 1 or (
+            self.expert_capacity and self.overflow_policy == "reroute"
+        )
+        routing_order = (
+            self._rank_experts(router_probabilities, top1_experts)
+            if needs_other_experts
+            else top1_experts.unsqueeze(1)
+        )
+        preferred_experts = routing_order[:, :self.top_k]
         if self.expert_capacity:
             assigned_experts, capacity = self._assign_experts_with_capacity(
                 router_probabilities,
                 top1_experts,
+                routing_order,
             )
+            assigned_experts = assigned_experts.reshape(num_tokens, self.top_k)
         else:
-            assigned_experts = top1_experts
+            assigned_experts = preferred_experts
             capacity = None
 
-        # Auxiliary Loss 使用容量溢出二次路由之前的原始 Top-1 选择结果，
-        # 以及当前层的平均 Router 概率。
+        # 按原始 Top-k 派发请求统计负载，每个 Token 贡献 k 次选择。
+        tokens_per_expert = None
+        if self.auxiliary_loss or self.collect_router_statistics:
+            tokens_per_expert = torch.bincount(
+                preferred_experts.reshape(-1),
+                minlength=self.num_experts,
+            )
         aux_loss: Optional[torch.Tensor] = None
         if self.auxiliary_loss:
-            first_choice_counts = torch.bincount(
-                top1_experts,
-                minlength=self.num_experts,
-            ).to(dtype=router_probabilities.dtype)
-            expert_fraction = first_choice_counts / float(num_tokens)
+            expert_fraction = tokens_per_expert.to(router_probabilities.dtype) / (
+                num_tokens * self.top_k
+            )
             mean_router_probability = router_probabilities.mean(dim=0)
             aux_loss = (
                 self.aux_loss_coef
@@ -5648,12 +5697,11 @@ class SwitchMoE(nn.Module):
                 * torch.sum(expert_fraction * mean_router_probability)
             )
 
-        # 每个成功分配的 Token 只执行一次派发。
-        # 经过所有候选轮次仍未分配的 Token，仅在启用 Token Dropping 时丢弃。
+        # 用各专家原始 Softmax 概率加权。缺失的派发不改变其余门控权重。
         flat_outputs = torch.zeros_like(flat_tokens)
         for expert_id, expert in enumerate(self.experts.values()):
             token_indices = torch.nonzero(
-                assigned_experts == expert_id,
+                (assigned_experts == expert_id).any(dim=1),
                 as_tuple=False,
             ).flatten()
             if token_indices.numel() == 0:
@@ -5665,38 +5713,40 @@ class SwitchMoE(nn.Module):
                 token_indices,
                 expert_id,
             ].to(dtype=expert_outputs.dtype).unsqueeze(-1)
+            weighted_outputs = expert_outputs * gate
+            if self.top_k > 1:
+                weighted_outputs = weighted_outputs + flat_outputs.index_select(
+                    0, token_indices
+                )
             flat_outputs = flat_outputs.index_copy(
                 0,
                 token_indices,
-                expert_outputs * gate,
+                weighted_outputs,
             )
 
         outputs = flat_outputs.reshape(batch_size, token_count, hidden_dim)
 
         stats: Dict[str, Any] = {}
         if self.collect_router_statistics:
-            tokens_per_expert = torch.bincount(
-                top1_experts,
-                minlength=self.num_experts,
-            )
+            valid_assignments = assigned_experts >= 0
             processed_tokens_per_expert = torch.bincount(
-                assigned_experts[assigned_experts >= 0],
+                assigned_experts[valid_assignments],
                 minlength=self.num_experts,
             )
-            rerouted_mask = (
-                (assigned_experts >= 0)
-                & (assigned_experts != top1_experts)
-            )
-            dropped_mask = assigned_experts < 0
+            originally_preferred = (
+                assigned_experts.unsqueeze(2) == preferred_experts.unsqueeze(1)
+            ).any(dim=2)
+            rerouted_mask = valid_assignments & ~originally_preferred
+            dropped_mask = ~valid_assignments.any(dim=1)
             stats = {
-                # 为兼容旧接口，此字段表示各 Expert 原始 Top-1 路由需求量。
+                # 派发请求量与处理量按 Token-Expert 对计数。
                 "tokens_per_expert": tokens_per_expert,
                 "router_prob_sum": router_probabilities.sum(dim=0),
                 "top1_prob_sum": top1_probabilities.sum(),
                 "num_tokens": num_tokens,
                 # 表示容量限制和溢出处理后的实际派发数量。
                 "processed_tokens_per_expert": processed_tokens_per_expert,
-                "rerouted_tokens": int(rerouted_mask.sum().item()),
+                "rerouted_tokens": int(rerouted_mask.any(dim=1).sum().item()),
                 "rerouted_tokens_per_expert": torch.bincount(
                     assigned_experts[rerouted_mask],
                     minlength=self.num_experts,
@@ -5732,6 +5782,8 @@ class SwitchTransformerBlock(nn.Module):
         aux_loss_coef: float = DEFAULT_CONFIG["model_cfg"]["aux_loss_coef"],
         capacity_factor: float = DEFAULT_CONFIG["model_cfg"]["capacity_factor"],
         token_dropping: bool = DEFAULT_CONFIG["model_cfg"]["token_dropping"],
+        top_k: int = DEFAULT_CONFIG["model_cfg"]["top_k"],
+        overflow_policy: str = DEFAULT_CONFIG["model_cfg"]["overflow_policy"],
     ) -> None:
         super().__init__()
         self.use_moe = bool(use_moe)
@@ -5755,6 +5807,8 @@ class SwitchTransformerBlock(nn.Module):
                 aux_loss_coef=aux_loss_coef,
                 capacity_factor=capacity_factor,
                 token_dropping=token_dropping,
+                top_k=top_k,
+                overflow_policy=overflow_policy,
             )
         else:
             self.mlp = SwitchFeedForward(
@@ -5812,6 +5866,8 @@ class SwitchViT(nn.Module):
         aux_loss_coef: float = DEFAULT_CONFIG["model_cfg"]["aux_loss_coef"],
         capacity_factor: float = DEFAULT_CONFIG["model_cfg"]["capacity_factor"],
         token_dropping: bool = DEFAULT_CONFIG["model_cfg"]["token_dropping"],
+        top_k: int = DEFAULT_CONFIG["model_cfg"]["top_k"],
+        overflow_policy: str = DEFAULT_CONFIG["model_cfg"]["overflow_policy"],
     ) -> None:
         super().__init__()
         (
@@ -5836,6 +5892,8 @@ class SwitchViT(nn.Module):
             aux_loss_coef=aux_loss_coef,
             capacity_factor=capacity_factor,
             token_dropping=token_dropping,
+            top_k=top_k,
+            overflow_policy=overflow_policy,
         )
         in_channels, image_height, image_width = self.input_shape
 
@@ -5843,6 +5901,7 @@ class SwitchViT(nn.Module):
         self.transformer_layers = transformer_layers
         self.hidden_dim = hidden_dim
         self.num_experts = num_experts
+        self.top_k = top_k
         self.moe_block_indices = normalized_moe_blocks
         self.patch_size = patch_size
 
@@ -5874,6 +5933,8 @@ class SwitchViT(nn.Module):
                 aux_loss_coef=aux_loss_coef,
                 capacity_factor=capacity_factor,
                 token_dropping=token_dropping,
+                top_k=top_k,
+                overflow_policy=overflow_policy,
             )
             for block_index in range(1, transformer_layers + 1)
         ])
@@ -5989,6 +6050,8 @@ def build_switch_vit_model(cfg: Any) -> nn.Module:
         aux_loss_coef=model_cfg["aux_loss_coef"],
         capacity_factor=model_cfg["capacity_factor"],
         token_dropping=model_cfg["token_dropping"],
+        top_k=model_cfg["top_k"],
+        overflow_policy=model_cfg["overflow_policy"],
     )
 
 
@@ -10172,6 +10235,8 @@ CLI_CONFIG_FIELD_MAP: Mapping[str, Tuple[str, ...]] = {
     "expert_hidden_dim": ("model_cfg", "expert_hidden_dim"),
     "moe_block_indices": ("model_cfg", "moe_block_indices"),
     "routing": ("model_cfg", "routing"),
+    "top_k": ("model_cfg", "top_k"),
+    "overflow_policy": ("model_cfg", "overflow_policy"),
     "dropout": ("model_cfg", "dropout"),
     "aux_loss_coef": ("model_cfg", "aux_loss_coef"),
     "capacity_factor": ("model_cfg", "capacity_factor"),
@@ -10273,7 +10338,25 @@ def parse_args(method_cli_argument_registrar: Optional[MethodCliArgumentRegistra
         metavar="BLOCK",
         help="使用 MoE FFN 的 Transformer Block 编号，例如：--moe-block-indices 2 4 6。",
     )
-    parser.add_argument("--routing", choices=SUPPORTED_ROUTING_TYPES, default=None)
+    parser.add_argument(
+        "--routing",
+        choices=SUPPORTED_ROUTING_TYPES,
+        default=None,
+        help="兼容旧配置。每个 Token 的专家数量由 --top-k 控制。",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="每个 Token 选用的专家数量，默认 1，最大为 --num-experts。",
+    )
+    parser.add_argument(
+        "--overflow-policy",
+        choices=OVERFLOW_POLICIES,
+        default=None,
+        help="drop：跳过满载候选；reroute：尝试后续专家补位；"
+        "auto：Top-1 补位，Top-k (k>1) 跳过满载候选。",
+    )
     parser.add_argument("--dropout", type=float, default=None)
 
     # 数值为 0 时关闭对应功能；正数表示启用。
@@ -10294,7 +10377,7 @@ def parse_args(method_cli_argument_registrar: Optional[MethodCliArgumentRegistra
         type=_parse_bool_cli_value,
         default=None,
         metavar="True|False",
-        help="容量耗尽且所有专家均无法接收 Token 时，是否丢弃 Token。",
+        help="Token 无法分配给任何候选专家时，是否跳过该 Token 的 MoE 计算。",
     )
     parser.add_argument(
         "--router-statistics",

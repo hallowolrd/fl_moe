@@ -37,6 +37,10 @@ class SwitchViTTests(unittest.TestCase):
             ("moe_block_indices", [2, 2]),
             ("dropout", 1.0),
             ("routing", "top2"),
+            ("top_k", 0),
+            ("top_k", True),
+            ("top_k", 5),
+            ("overflow_policy", "invalid"),
             ("aux_loss_coef", -0.1),
             ("capacity_factor", float("nan")),
             ("capacity_factor", 0.5),
@@ -107,6 +111,24 @@ class SwitchViTTests(unittest.TestCase):
                 "router_statistics": False,
             },
         )
+
+    def test_top_k_cli_config_reaches_every_moe_layer(self) -> None:
+        argv = [
+            "uniform.py",
+            "--num-experts", "4",
+            "--top-k", "2",
+            "--overflow-policy", "reroute",
+        ]
+        with patch.object(sys, "argv", argv):
+            args = base.parse_args()
+        cfg = base.load_embedded_config(
+            config_overrides=base.build_common_cli_overrides(args)
+        )
+        model = base.build_switch_vit_model(cfg)
+        for block in model.blocks:
+            if block.use_moe:
+                self.assertEqual(block.mlp.top_k, 2)
+                self.assertEqual(block.mlp.overflow_policy, "reroute")
 
     def test_switch_vit_cli_accepts_explicit_boolean_values(self) -> None:
         argv = [
@@ -434,6 +456,84 @@ class SwitchViTTests(unittest.TestCase):
             stats["rerouted_tokens_per_expert"].tolist(),
             [0, 3, 3],
         )
+
+    def test_top_k_combines_original_router_gates_and_backpropagates(self) -> None:
+        moe = base.SwitchMoE(
+            hidden_dim=1,
+            expert_hidden_dim=2,
+            num_experts=3,
+            top_k=2,
+            aux_loss_coef=0.1,
+        )
+        with torch.no_grad():
+            moe.router.projection.weight.zero_()
+            moe.router.projection.bias.copy_(torch.tensor([0.60, 0.25, 0.15]).log())
+            for expert_id, expert in enumerate(moe.experts.values()):
+                expert.fc2.weight.zero_()
+                expert.fc2.bias.fill_(expert_id + 1)
+
+        output, stats, aux_loss = moe(torch.zeros(1, 1, 1))
+        torch.testing.assert_close(output, torch.tensor([[[1.10]]]))
+        torch.testing.assert_close(aux_loss, torch.tensor(0.1275))
+        self.assertEqual(stats["processed_tokens_per_expert"].tolist(), [1, 1, 0])
+        output.sum().backward()
+        self.assertGreater(moe.router.projection.bias.grad.abs().sum().item(), 0.0)
+        self.assertIsNone(moe.experts["expert_2"].fc2.bias.grad)
+
+    def test_top_k_capacity_preserves_partial_dispatch_or_reroutes(self) -> None:
+        probabilities = torch.tensor([[0.20, 0.70, 0.10], [0.60, 0.30, 0.10]])
+        for policy, expected in (("auto", [0.70, 0.60]), ("reroute", [0.80, 0.60])):
+            with self.subTest(policy=policy):
+                moe = base.SwitchMoE(
+                    hidden_dim=1,
+                    expert_hidden_dim=2,
+                    num_experts=3,
+                    top_k=2,
+                    capacity_factor=0.75,
+                    token_dropping=True,
+                    overflow_policy=policy,
+                )
+                # Constant experts make each gate's contribution visible.
+                with torch.no_grad():
+                    for expert in moe.experts.values():
+                        expert.fc2.weight.zero_()
+                        expert.fc2.bias.fill_(1)
+                top1_probabilities, top1_experts = probabilities.max(dim=1)
+                with patch.object(
+                    moe.router,
+                    "forward",
+                    return_value=(probabilities, top1_probabilities, top1_experts),
+                ):
+                    output, stats, _ = moe(torch.zeros(1, 2, 1))
+
+                torch.testing.assert_close(output.flatten(), torch.tensor(expected))
+                self.assertEqual(stats["tokens_per_expert"].tolist(), [2, 2, 0])
+                self.assertEqual(stats["rerouted_tokens"], int(policy == "reroute"))
+                self.assertEqual(stats["dropped_tokens"], 0)
+
+    def test_top_k_token_dropping_requires_all_candidates_to_be_full(self) -> None:
+        for token_dropping in (True, False):
+            with self.subTest(token_dropping=token_dropping):
+                moe = base.SwitchMoE(
+                    hidden_dim=1,
+                    expert_hidden_dim=2,
+                    num_experts=4,
+                    top_k=2,
+                    capacity_factor=1.0,
+                    token_dropping=token_dropping,
+                )
+                with torch.no_grad():
+                    moe.router.projection.weight.zero_()
+                    moe.router.projection.bias.copy_(torch.tensor([4., 3., 2., 1.]))
+                inputs = torch.zeros(1, 3, 1)
+                if token_dropping:
+                    output, stats, _ = moe(inputs)
+                    torch.testing.assert_close(output[:, -1], torch.zeros(1, 1))
+                    self.assertEqual(stats["dropped_tokens"], 1)
+                    self.assertEqual(stats["processed_tokens_per_expert"].tolist(), [2, 2, 0, 0])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "token_dropping=False"):
+                        moe(inputs)
 
     def test_switch_vit_capacity_config_reaches_every_moe_layer(self) -> None:
         cfg = {

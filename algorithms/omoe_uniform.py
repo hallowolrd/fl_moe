@@ -465,6 +465,8 @@ def _inject_omoe_forward(model: torch.nn.Module) -> torch.nn.Module:
                 f"第 {block_index} 个 MoE Block 的 mlp 不是 base.SwitchMoE，"
                 f"当前类型：{type(moe_module).__name__}。"
             )
+        if moe_module.top_k != 1:
+            raise ValueError("OMoE 输出正交化仅支持 --top-k 1。")
 
         if not isinstance(moe_module, OMoESwitchMoE):
             moe_module.__class__ = OMoESwitchMoE
