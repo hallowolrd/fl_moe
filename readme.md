@@ -24,6 +24,7 @@ CUDA_VISIBLE_DEVICES=1 python algorithms/uniform.py \
     --batch-size 128 \
     --data-augmentation true \
     --num-experts 4 \
+    --top-k 1 \
     --transformer-layers 6 \
     --hidden-dim 256 \
     --attention-heads 4 \
