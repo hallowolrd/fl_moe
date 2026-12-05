@@ -101,7 +101,7 @@ class ConfigRecordTests(unittest.TestCase):
             {
                 "save_config": True,
                 "save_results_csv": True,
-                "progress_bar": True,
+                "progress_bar": False,
             },
         )
         self.assertEqual(

@@ -131,7 +131,7 @@ DEFAULT_CONFIG = {
     "logging": {
         "save_config": True,
         "save_results_csv": True,
-        "progress_bar": True,
+        "progress_bar": False,  # 兼容旧配置，联邦训练不再显示动态进度条。
     },
 }
 
@@ -405,6 +405,7 @@ import math
 import random
 import re
 import threading
+import time
 import traceback
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -433,7 +434,6 @@ import yaml
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Subset
 from torchvision import datasets, transforms
-from tqdm.auto import tqdm
 
 
 # ============================================================================
@@ -989,8 +989,9 @@ def _build_config_record(
     )
     record["logging"] = {
         key: _cfg_get_bool(logging_cfg, key, _default_config_value(f"logging.{key}"))
-        for key in ("save_config", "save_results_csv", "progress_bar")
+        for key in ("save_config", "save_results_csv")
     }
+    record["logging"]["progress_bar"] = False
 
     # 9. 输出配置：包含实验命名策略，便于理解目录如何分配。
     run_cfg = _deep_merge(
@@ -8892,186 +8893,78 @@ class FLServer:
             _cfg_get(self.cfg, "seed", _default_config_value("seed"))
         )
 
-        logging_cfg = _cfg_get(
-            self.cfg,
-            "logging",
-            _default_config_value("logging"),
-        )
-
-        # 日志行为固定：每轮记录，不提供配置入口。
-        log_every = 1
-        console_round_summary = True
-        file_round_detail = True
-        progress_in_non_tty = False
-
-        # 仅进度条显示本身保留为可配置项。
-        progress_bar_enabled = _cfg_get_bool(
-            logging_cfg,
-            "progress_bar",
-            _default_config_value("logging.progress_bar"),
-        )
-
         if rounds <= 0:
             raise ValueError(f"rounds 必须大于 0，当前值：{rounds}")
 
         self.print_startup_summary()
+        use_cuda = self.device.type == "cuda"
 
-        # 预估整个实验的客户端训练步数。
-        # 进度条单位：完成一个客户端本地训练。
-        total_client_steps = len(
-            select_clients(
+        for round_id in range(1, rounds + 1):
+            selected_clients = select_clients(
                 clients=self.clients,
                 frac=frac,
-                round_id=1,
+                round_id=round_id,
                 seed=seed,
             )
-        ) * rounds
 
-        # 进度条只写到 Python 原始 stderr。
-        # 这样即使 train.py 用 tee_output_to_file() 捕获 stdout / stderr，
-        # tqdm 进度条也尽量不会进入 train.log。
-        #
-        # 注意：
-        # utils/logging.py 里也建议对 stderr 做 tqdm 过滤，
-        # 这里和 TeeStream 过滤是双保险。
-        progress_file = getattr(sys, "__stderr__", sys.stderr)
-        progress_is_tty = bool(
-            getattr(progress_file, "isatty", lambda: False)()
-        )
-        progress_enabled = bool(progress_bar_enabled) and (
-            progress_is_tty or bool(progress_in_non_tty)
-        )
-
-        progress_bar = tqdm(
-            total=total_client_steps,
-            desc="Training",
-            dynamic_ncols=True,
-            leave=True,
-            file=progress_file,
-            disable=not progress_enabled,
-            mininterval=0.5,
-        )
-
-        try:
-            for round_id in range(1, rounds + 1):
-                selected_clients = select_clients(
-                    clients=self.clients,
-                    frac=frac,
-                    round_id=round_id,
-                    seed=seed,
+            # Epoch 模式下，先检查每个客户端都有可训练的 batch。
+            if _cfg_get(self.cfg, "local_steps", _default_config_value("local_steps")) is None:
+                local_epochs = int(
+                    _cfg_get(self.cfg, "local_epochs", _default_config_value("local_epochs"))
                 )
+                planned_steps_by_client = {
+                    int(client.client_id): local_epochs * len(client.train_loader)
+                    for client in selected_clients
+                }
+                if any(step_count <= 0 for step_count in planned_steps_by_client.values()):
+                    raise ValueError(
+                        "Epoch 本地训练模式下，参与客户端必须至少有一个训练 batch；"
+                        f"当前预计更新次数：{planned_steps_by_client}。"
+                    )
 
-                # Epoch 模式下，每个客户端的实际更新次数由 DataLoader 长度决定。
-                # 在开始本轮本地训练前先检查，避免完成昂贵训练后才发现步数不一致。
-                if _cfg_get(self.cfg, "local_steps", _default_config_value("local_steps")) is None:
-                    local_epochs = int(
-            _cfg_get(
-                self.cfg,
-                "local_epochs",
-                _default_config_value("local_epochs"),
+            if use_cuda:
+                torch.cuda.synchronize(self.device)
+            train_start = time.perf_counter()
+            client_updates = train_selected_clients(
+                clients=selected_clients,
+                global_model=self.global_model,
+                round_id=round_id,
             )
-        )
-                    planned_steps_by_client = {
-                        int(client.client_id): (
-                            local_epochs * len(client.train_loader)
-                        )
-                        for client in selected_clients
-                    }
-                    if any(step_count <= 0 for step_count in planned_steps_by_client.values()):
-                        raise ValueError(
-                            "Epoch 本地训练模式下，参与客户端必须至少有一个训练 batch；"
-                            f"当前预计更新次数：{planned_steps_by_client}。"
-                        )
+            if use_cuda:
+                torch.cuda.synchronize(self.device)
+            train_end = time.perf_counter()
 
-                client_updates: List[ClientUpdate] = []
+            aggregation_info = self.aggregate_client_updates(
+                client_updates=client_updates,
+            )
+            if use_cuda:
+                torch.cuda.synchronize(self.device)
+            aggregation_end = time.perf_counter()
 
-                # 逐客户端训练，保证每完成一个客户端本地训练就更新一次总进度条。
-                for client in selected_clients:
-                    single_client_updates = train_selected_clients(
-                        clients=[client],
-                        global_model=self.global_model,
-                        round_id=round_id,
-                    )
-                    client_updates.extend(single_client_updates)
+            eval_result = self.evaluate_global_model()
 
-                    if not progress_bar.disable:
-                        progress_bar.set_postfix(
-                            round=f"{round_id}/{rounds}",
-                            client=int(client.client_id),
-                            best=f"{self.train_state.best_acc:.2f}%",
-                            refresh=False,
-                        )
-                        progress_bar.update(len(single_client_updates))
+            if eval_result.acc > self.train_state.best_acc:
+                self.train_state.best_acc = float(eval_result.acc)
+                self.train_state.best_round = int(round_id)
 
-                # 聚合前先清掉控制台进度条，避免 print 的每轮摘要和 tqdm 混在一起。
-                if not progress_bar.disable:
-                    progress_bar.clear()
+            self.train_state.round_id = int(round_id)
 
-                aggregation_info = self.aggregate_client_updates(
-                    client_updates=client_updates,
-                )
-
-                if not progress_bar.disable:
-                    progress_bar.refresh()
-
-                eval_result = self.evaluate_global_model()
-
-                if eval_result.acc > self.train_state.best_acc:
-                    self.train_state.best_acc = float(eval_result.acc)
-                    self.train_state.best_round = int(round_id)
-
-                self.train_state.round_id = int(round_id)
-
-                round_result = self.build_round_result(
-                    round_id=round_id,
-                    selected_clients=selected_clients,
-                    client_updates=client_updates,
-                    eval_result=eval_result,
-                    aggregation_info=aggregation_info,
-                )
-                self.round_results.append(round_result)
-
-                avg_train_loss = round_result.train_metrics.get(
-                    "avg_train_loss",
-                    None,
-                )
-                if avg_train_loss is None:
-                    avg_train_loss_text = "nan"
-                else:
-                    avg_train_loss_text = f"{avg_train_loss:.4f}"
-
-                if not progress_bar.disable:
-                    progress_bar.set_postfix(
-                        round=f"{round_id}/{rounds}",
-                        client="done",
-                        acc=f"{eval_result.acc:.2f}%",
-                        best=f"{self.train_state.best_acc:.2f}%",
-                        loss=avg_train_loss_text,
-                        refresh=False,
-                    )
-                    progress_bar.refresh()
-
-                if log_every > 0 and round_id % log_every == 0:
-                    if not progress_bar.disable:
-                        progress_bar.clear()
-
-                    # 控制台短摘要：给人实时看。
-                    # 由于 train.py 的 tee 会双写 stdout，
-                    # 这一行也会进入 train.log，作为每轮简洁摘要。
-                    if console_round_summary:
-                        self.print_round_summary(round_result)
-
-                    # 文件详细日志：只写 train.log，不污染控制台。
-                    if file_round_detail:
-                        self.print_file_round_detail(round_result)
-
-                    if not progress_bar.disable:
-                        progress_bar.refresh()
-
-                self._cleanup_after_round()
-
-        finally:
-            progress_bar.close()
+            round_result = self.build_round_result(
+                round_id=round_id,
+                selected_clients=selected_clients,
+                client_updates=client_updates,
+                eval_result=eval_result,
+                aggregation_info=aggregation_info,
+            )
+            self.round_results.append(round_result)
+            self.print_round_summary(round_result)
+            print(
+                f"[Round {round_id:03d}] "
+                f"client_train_time={train_end - train_start:.3f}s | "
+                f"aggregation_time={aggregation_end - train_end:.3f}s"
+            )
+            self.print_file_round_detail(round_result)
+            self._cleanup_after_round()
 
         return ServerTrainResult(
             round_results=list(self.round_results),
@@ -10353,7 +10246,7 @@ def main(
 
     日志说明：
         - 普通 print / 报错信息会写入控制台和 train.log。
-        - tqdm 这类动态进度条只显示在控制台，不写入 train.log。
+        - 每轮训练和聚合分别记录耗时。
     """
     args = parse_args(method_cli_argument_registrar=method_cli_argument_registrar)
 
@@ -10454,9 +10347,6 @@ def run_training(
 
     这个函数会被 main() 包在 tee_output_to_file() 里面，
     所以这里的普通 print 和报错会同时写入控制台和 train.log。
-
-    注意：
-        tqdm 进度条由 utils/logging.py 过滤，不写入 train.log。
 
     总流程：
         1. 解析设备并保存完整配置
