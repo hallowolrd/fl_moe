@@ -14,17 +14,17 @@ conda activate fl_moe
 普通客户端等权 FedAvg 基线：
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 python algorithms/uniform.py \
+CUDA_VISIBLE_DEVICES=1 nohup python -u algorithms/uniform.py \
     --dataset cifar10 \
-    --num-clients 5 \
+    --num-clients 10 \
     --alpha 0.1 \
     --dirichlet-sample-balance unbalanced \
     --rounds 100 \
-    --local-steps 200 \
+    --local-epochs 2 \
     --batch-size 128 \
     --data-augmentation true \
     --num-experts 4 \
-    --top-k 1 \
+    --top-k 2 \
     --transformer-layers 6 \
     --hidden-dim 256 \
     --attention-heads 4 \
@@ -39,7 +39,8 @@ CUDA_VISIBLE_DEVICES=1 python algorithms/uniform.py \
     --momentum 0 \
     --weight-decay 0.000 \
     --seed 0 \
-    --output-dir outputs/qingcai
+    --output-dir outputs/gap \
+    > /dev/null 2>&1 < /dev/null &
 ```
 
 `--capacity-factor 0` 关闭专家容量限制。设为正数后，满载的 Top-k 候选会被跳过。若所有候选都无法接收该 token，它会通过残差连接继续传递。
