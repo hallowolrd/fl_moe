@@ -19,9 +19,9 @@ CUDA_VISIBLE_DEVICES=1 nohup python -u algorithms/uniform.py \
     --num-clients 10 \
     --alpha 0.1 \
     --dirichlet-sample-balance unbalanced \
-    --rounds 100 \
-    --local-epochs 2 \
-    --batch-size 128 \
+    --rounds 50 \
+    --local-epochs 1 \
+    --batch-size 64 \
     --data-augmentation true \
     --num-experts 4 \
     --top-k 2 \
